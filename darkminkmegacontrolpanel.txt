@@ -3279,7 +3279,13 @@ do
 		end)
 
 		runBtn.MouseButton1Click:Connect(function()
-			setRunning(not mouseData.running, true)
+			local nextState = not mouseData.running
+			if nextState then
+				autoClickMasterActive = true
+				syncOverlayVisibility()
+				notifyFeatureState("AUTO_CLICK", true)
+			end
+			setRunning(nextState, true)
 		end)
 
 		delBtn.InputBegan:Connect(function(input)
