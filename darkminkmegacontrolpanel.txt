@@ -1,6 +1,6 @@
 --==============================================================
 -- DARKMINK MEGA CONTROL PANEL - MERGED & UPGRADED
--- CHARACTER | LOCATION | FIX LAG | SERVER | PLAYER | SETTING | QUICK KEY
+-- CHARACTER | LOCATION | FIX LAG | SERVER | PLAYER | SETTING | QUICK KEY | AUTO CLICK
 -- Place as ONE LocalScript in StarterPlayerScripts (or run via executor).
 -- RightShift toggles the whole panel.
 --==============================================================
@@ -12,6 +12,13 @@ local Lighting = game:GetService("Lighting")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local TweenService = game:GetService("TweenService")
+local GuiService = game:GetService("GuiService")
+local Workspace = game:GetService("Workspace")
+
+local VirtualInputManager = nil
+pcall(function()
+	VirtualInputManager = game:GetService("VirtualInputManager")
+end)
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
@@ -21,6 +28,9 @@ if oldMaster then oldMaster:Destroy() end
 
 local oldQuickKeyGui = PlayerGui:FindFirstChild("DarkminkQuickKeyBarGui")
 if oldQuickKeyGui then oldQuickKeyGui:Destroy() end
+
+local oldAutoClickOverlayGui = PlayerGui:FindFirstChild("DarkminkAutoClickOverlayGui")
+if oldAutoClickOverlayGui then oldAutoClickOverlayGui:Destroy() end
 
 local oldBlur = Lighting:FindFirstChild("DarkminkBackgroundBlur")
 if oldBlur then oldBlur:Destroy() end
@@ -33,7 +43,7 @@ local SAVE_FILE = "darkmink_mega_panel_config_v1.json"
 local DefaultConfig = {
 	menuScale = 100,
 	quickKeyScale = 100,
-	menuOpacityPercent = 100,
+	transparentMenuPercent = 100,
 	espSystemEnabled = true,
 	espAllEnabled = true,
 	speedValue = 32,
@@ -50,6 +60,9 @@ local DefaultConfig = {
 		CTRL_CLICK_TP = "NONE",
 		CHANGE_PLAYER_TP = "NONE",
 		START_STOP = "NONE",
+		FPS_BOOST = "NONE",
+		WHITE_SCREEN = "NONE",
+		AUTO_CLICK = "NONE",
 	},
 	quickKeyActive = {
 		WALK_SPEED = false,
@@ -61,6 +74,9 @@ local DefaultConfig = {
 		CTRL_CLICK_TP = false,
 		CHANGE_PLAYER_TP = false,
 		START_STOP = false,
+		FPS_BOOST = false,
+		WHITE_SCREEN = false,
+		AUTO_CLICK = false,
 	},
 	quickKeyOrder = {},
 	quickBarPos = { xScale = 0.84, xOffset = 0, yScale = 0.25, yOffset = 0 },
@@ -97,12 +113,10 @@ local function normalizeConfig(raw)
 	if type(raw.quickKeyScale) == "number" then
 		out.quickKeyScale = math.clamp(math.floor(raw.quickKeyScale + 0.5), 25, 250)
 	end
-	local rawOpacity = raw.menuOpacityPercent
-	if type(rawOpacity) ~= "number" and type(raw.blurPercent) == "number" then
-		rawOpacity = raw.blurPercent
-	end
-	if type(rawOpacity) == "number" then
-		out.menuOpacityPercent = math.clamp(math.floor(rawOpacity + 0.5), 0, 100)
+	if type(raw.transparentMenuPercent) == "number" then
+		out.transparentMenuPercent = math.clamp(math.floor(raw.transparentMenuPercent + 0.5), 0, 100)
+	elseif type(raw.blurPercent) == "number" then
+		out.transparentMenuPercent = math.clamp(math.floor(raw.blurPercent + 0.5), 0, 100)
 	end
 	if type(raw.espSystemEnabled) == "boolean" then
 		out.espSystemEnabled = raw.espSystemEnabled
@@ -244,50 +258,36 @@ end
 loadConfig()
 
 --==============================================================
--- MENU OPACITY & TEXT OUTLINE CONTROLLER
+-- TRANSPARENT MENU CONTROLLER
+-- 100% = solid / opaque menu (BackgroundTransparency = 0)
+-- 0%   = maximum transparency on menu panels (BackgroundTransparency = 0.9)
 --==============================================================
-local menuSurfaces = {}
-local function registerMenuSurface(guiObj, baseTransp, strokeObj, baseStrokeTransp)
-	table.insert(menuSurfaces, {
-		obj = guiObj,
-		baseTransp = baseTransp or 0,
-		stroke = strokeObj,
-		baseStrokeTransp = baseStrokeTransp or 0,
-	})
-end
+local setTransparentMenuExternal = nil
+local menuTransparencyTargets = {}
 
-local function applyTextOutline(textObj, strokeTransp)
-	if not textObj then return end
-	if textObj:IsA("TextLabel") or textObj:IsA("TextButton") or textObj:IsA("TextBox") then
-		textObj.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
-		textObj.TextStrokeTransparency = strokeTransp or 0.15
+local function registerMenuTransparencyTarget(obj, baseTransparency)
+	if obj then
+		menuTransparencyTargets[obj] = baseTransparency or 0
 	end
 end
 
-local function registerTextObject(textObj, strokeTransp)
-	applyTextOutline(textObj, strokeTransp)
-end
-
-local setMenuOpacityExternal = nil
-local function applyMenuOpacityPercent(pct)
+local function applyTransparentMenuPercent(pct, silent)
 	local clamped = math.clamp(math.floor((tonumber(pct) or 100) + 0.5), 0, 100)
-	Config.menuOpacityPercent = clamped
-	local hiddenFactor = 1 - (clamped / 100)
+	Config.transparentMenuPercent = clamped
 
-	for _, entry in ipairs(menuSurfaces) do
-		if entry.obj and entry.obj.Parent then
-			local targetTransp = entry.baseTransp + (1 - entry.baseTransp) * hiddenFactor
-			entry.obj.BackgroundTransparency = math.clamp(targetTransp, 0, 1)
-		end
-		if entry.stroke and entry.stroke.Parent then
-			local targetStroke = entry.baseStrokeTransp + (1 - entry.baseStrokeTransp) * hiddenFactor
-			entry.stroke.Transparency = math.clamp(targetStroke, 0, 1)
+	-- 100% -> 0 extra transparency (rõ/đặc nhất), 0% -> 0.9 extra transparency (trong suốt nhất)
+	local extraAlpha = ((100 - clamped) / 100) * 0.9
+	for obj, baseAlpha in pairs(menuTransparencyTargets) do
+		if obj and obj.Parent then
+			pcall(function()
+				obj.BackgroundTransparency = math.clamp(baseAlpha + extraAlpha, 0, 0.95)
+			end)
 		end
 	end
 
 	saveConfig()
-	if setMenuOpacityExternal then
-		setMenuOpacityExternal(clamped, true)
+	if setTransparentMenuExternal then
+		setTransparentMenuExternal(clamped, true)
 	end
 end
 
@@ -315,7 +315,7 @@ Instance.new("UICorner", Window).CornerRadius = UDim.new(0, 12)
 local windowStroke = Instance.new("UIStroke", Window)
 windowStroke.Color = Color3.fromRGB(55, 135, 235)
 windowStroke.Thickness = 2
-registerMenuSurface(Window, 0, windowStroke, 0)
+registerMenuTransparencyTarget(Window, 0)
 
 local MasterScale = Instance.new("UIScale")
 MasterScale.Name = "MasterMenuScale"
@@ -329,7 +329,7 @@ Header.BorderSizePixel = 0
 Header.ZIndex = 11
 Header.Parent = Window
 Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 12)
-registerMenuSurface(Header, 0, nil, 0)
+registerMenuTransparencyTarget(Header, 0)
 
 local Title = Instance.new("TextLabel")
 Title.BackgroundTransparency = 1
@@ -342,7 +342,6 @@ Title.TextSize = 17
 Title.TextXAlignment = Enum.TextXAlignment.Left
 Title.ZIndex = 12
 Title.Parent = Header
-registerTextObject(Title, 0.15)
 
 local function shellButton(text, x, color)
 	local b = Instance.new("TextButton")
@@ -357,8 +356,6 @@ local function shellButton(text, x, color)
 	b.ZIndex = 13
 	b.Parent = Header
 	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
-	registerMenuSurface(b, 0, nil, 0)
-	registerTextObject(b, 0.15)
 	return b
 end
 local MinButton = shellButton("—", -112, Color3.fromRGB(45, 70, 105))
@@ -372,15 +369,15 @@ Sidebar.BackgroundColor3 = Color3.fromRGB(15, 27, 45)
 Sidebar.BorderSizePixel = 0
 Sidebar.ZIndex = 11
 Sidebar.Parent = Window
-registerMenuSurface(Sidebar, 0, nil, 0)
+registerMenuTransparencyTarget(Sidebar, 0)
 
 local SideLayout = Instance.new("UIListLayout")
-SideLayout.Padding = UDim.new(0, 8)
+SideLayout.Padding = UDim.new(0, 6)
 SideLayout.SortOrder = Enum.SortOrder.LayoutOrder
 SideLayout.Parent = Sidebar
 
 local SidePadding = Instance.new("UIPadding")
-SidePadding.PaddingTop = UDim.new(0, 14)
+SidePadding.PaddingTop = UDim.new(0, 10)
 SidePadding.PaddingLeft = UDim.new(0, 10)
 SidePadding.PaddingRight = UDim.new(0, 10)
 SidePadding.Parent = Sidebar
@@ -393,7 +390,7 @@ Content.BorderSizePixel = 0
 Content.ClipsDescendants = true
 Content.ZIndex = 11
 Content.Parent = Window
-registerMenuSurface(Content, 0, nil, 0)
+registerMenuTransparencyTarget(Content, 0)
 
 local function makePage(name)
 	local page = Instance.new("Frame")
@@ -414,6 +411,7 @@ local PageServer = makePage("SERVER")
 local PageSettings = makePage("SETTINGS")
 local PageQuickKey = makePage("QUICK_KEY")
 local PagePlayer = makePage("PLAYER")
+local PageAutoClick = makePage("AUTO_CLICK")
 
 local pages = {
 	{"CHARACTER", PageCharacter},
@@ -423,6 +421,7 @@ local pages = {
 	{"SETTING", PageSettings},
 	{"QUICK KEY", PageQuickKey},
 	{"PLAYER", PagePlayer},
+	{"AUTO CLICK", PageAutoClick},
 }
 
 local tabButtons = {}
@@ -444,7 +443,7 @@ end
 for index, entry in ipairs(pages) do
 	local b = Instance.new("TextButton")
 	b.Name = entry[1] .. "Tab"
-	b.Size = UDim2.new(1, 0, 0, 40)
+	b.Size = UDim2.new(1, 0, 0, 38)
 	b.BackgroundColor3 = Color3.fromRGB(25, 43, 67)
 	b.Text = entry[1]
 	b.TextColor3 = Color3.fromRGB(185, 202, 225)
@@ -456,8 +455,6 @@ for index, entry in ipairs(pages) do
 	b.Parent = Sidebar
 	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
 	tabButtons[entry[2]] = b
-	registerMenuSurface(b, 0, nil, 0)
-	registerTextObject(b, 0.15)
 	b.MouseButton1Click:Connect(function() selectPage(entry[2]) end)
 end
 
@@ -520,7 +517,7 @@ do
 end
 
 --==============================================================
--- SHARED FEATURE CONTROLLERS (CHARACTER + PLAYER HOTKEYS)
+-- SHARED FEATURE CONTROLLERS
 --==============================================================
 local Actions = {}
 local FeatureStates = {
@@ -533,6 +530,9 @@ local FeatureStates = {
 	CTRL_CLICK_TP = false,
 	CHANGE_PLAYER_TP = false,
 	START_STOP = false,
+	FPS_BOOST = false,
+	WHITE_SCREEN = false,
+	AUTO_CLICK = false,
 }
 local onFeatureStateChangedCallbacks = {}
 
@@ -555,7 +555,7 @@ local function createSliderSettingCard(parent, layoutOrder, titleText, descText,
 	card.LayoutOrder = layoutOrder
 	card.Parent = parent
 	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 9)
-	registerMenuSurface(card, 0, nil, 0)
+	registerMenuTransparencyTarget(card, 0)
 
 	local heading = Instance.new("TextLabel")
 	heading.BackgroundTransparency = 1
@@ -567,7 +567,6 @@ local function createSliderSettingCard(parent, layoutOrder, titleText, descText,
 	heading.TextSize = 15
 	heading.TextXAlignment = Enum.TextXAlignment.Left
 	heading.Parent = card
-	registerTextObject(heading, 0.15)
 
 	local description = Instance.new("TextLabel")
 	description.BackgroundTransparency = 1
@@ -579,7 +578,6 @@ local function createSliderSettingCard(parent, layoutOrder, titleText, descText,
 	description.TextSize = 11
 	description.TextXAlignment = Enum.TextXAlignment.Left
 	description.Parent = card
-	registerTextObject(description, 0.15)
 
 	local valueBox = Instance.new("TextBox")
 	valueBox.Position = UDim2.fromOffset(14, 58)
@@ -593,8 +591,6 @@ local function createSliderSettingCard(parent, layoutOrder, titleText, descText,
 	valueBox.ClearTextOnFocus = false
 	valueBox.Parent = card
 	Instance.new("UICorner", valueBox).CornerRadius = UDim.new(0, 5)
-	registerMenuSurface(valueBox, 0, nil, 0)
-	registerTextObject(valueBox, 0.15)
 
 	local percent = Instance.new("TextLabel")
 	percent.BackgroundTransparency = 1
@@ -605,7 +601,6 @@ local function createSliderSettingCard(parent, layoutOrder, titleText, descText,
 	percent.TextColor3 = Color3.fromRGB(210, 220, 240)
 	percent.TextSize = 14
 	percent.Parent = card
-	registerTextObject(percent, 0.15)
 
 	local track = Instance.new("Frame")
 	track.Position = UDim2.new(0, 14, 0, 110)
@@ -615,7 +610,6 @@ local function createSliderSettingCard(parent, layoutOrder, titleText, descText,
 	track.Active = true
 	track.Parent = card
 	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
-	registerMenuSurface(track, 0, nil, 0)
 
 	local span = math.max(maxVal - minVal, 1)
 	local initAlpha = math.clamp((initialVal - minVal) / span, 0, 1)
@@ -626,7 +620,6 @@ local function createSliderSettingCard(parent, layoutOrder, titleText, descText,
 	fill.BorderSizePixel = 0
 	fill.Parent = track
 	Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
-	registerMenuSurface(fill, 0, nil, 0)
 
 	local knob = Instance.new("Frame")
 	knob.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -637,7 +630,6 @@ local function createSliderSettingCard(parent, layoutOrder, titleText, descText,
 	knob.ZIndex = 3
 	knob.Parent = track
 	Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
-	registerMenuSurface(knob, 0, nil, 0)
 
 	local currentVal = initialVal
 	local function setVal(v, silent)
@@ -748,18 +740,20 @@ do
 		end
 	)
 
-	setMenuOpacityExternal = createSliderSettingCard(
+	setTransparentMenuExternal = createSliderSettingCard(
 		scroll,
 		3,
-		"BACKGROUND BLUR",
-		"Menu opacity from 100% down to 0% (lower = more see-through menu).",
+		"TRANSPARENT MENU",
+		"Adjust menu transparency/opacity from 0% to 100% (100% = max opacity).",
 		0,
 		100,
-		Config.menuOpacityPercent,
+		Config.transparentMenuPercent,
 		function(val)
-			applyMenuOpacityPercent(val)
+			applyTransparentMenuPercent(val, false)
 		end
 	)
+
+	applyTransparentMenuPercent(Config.transparentMenuPercent, true)
 end
 
 --================ CHARACTER CONTROLLER ================
@@ -1084,7 +1078,6 @@ do
 
 	getCharacter()
 
-	-- CHARACTER UI
 	local Main = Instance.new("Frame")
 	Main.Size = UDim2.fromOffset(320, 505)
 	Main.Position = UDim2.fromOffset(12, 12)
@@ -1095,14 +1088,13 @@ do
 	local Outline = Instance.new("UIStroke", Main)
 	Outline.Color = Color3.fromRGB(65, 130, 255)
 	Outline.Thickness = 1.5
-	registerMenuSurface(Main, 0, Outline, 0)
+	registerMenuTransparencyTarget(Main, 0)
 
 	local Top = Instance.new("Frame", Main)
 	Top.Size = UDim2.new(1, 0, 0, 40)
 	Top.BackgroundColor3 = Color3.fromRGB(35, 45, 65)
 	Top.BorderSizePixel = 0
 	Instance.new("UICorner", Top).CornerRadius = UDim.new(0, 10)
-	registerMenuSurface(Top, 0, nil, 0)
 
 	local topTitle = Instance.new("TextLabel", Top)
 	topTitle.Size = UDim2.new(1, -110, 1, 0)
@@ -1113,7 +1105,6 @@ do
 	topTitle.Font = Enum.Font.GothamBold
 	topTitle.TextSize = 14
 	topTitle.TextXAlignment = Enum.TextXAlignment.Left
-	registerTextObject(topTitle, 0.15)
 
 	local Content = Instance.new("Frame", Main)
 	Content.Position = UDim2.fromOffset(12, 50)
@@ -1130,7 +1121,6 @@ do
 		lbl.Font = Enum.Font.Gotham
 		lbl.TextSize = 11
 		lbl.TextXAlignment = Enum.TextXAlignment.Left
-		registerTextObject(lbl, 0.15)
 		return lbl
 	end
 
@@ -1146,8 +1136,6 @@ do
 		box.TextSize = 13
 		box.ClearTextOnFocus = false
 		Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
-		registerMenuSurface(box, 0, nil, 0)
-		registerTextObject(box, 0.15)
 		return box
 	end
 
@@ -1162,8 +1150,6 @@ do
 		b.Font = Enum.Font.GothamBold
 		b.TextSize = 12
 		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
-		registerMenuSurface(b, 0, nil, 0)
-		registerTextObject(b, 0.15)
 		return b
 	end
 
@@ -1192,7 +1178,6 @@ do
 	TPInfo.TextColor3 = Color3.fromRGB(170, 185, 210)
 	TPInfo.Font = Enum.Font.Gotham
 	TPInfo.TextSize = 11
-	registerTextObject(TPInfo, 0.15)
 
 	local function setButtonState(btn, enabled, name)
 		btn.Text = name .. (enabled and ": ON" or ": OFF")
@@ -1324,7 +1309,7 @@ do
 	main.BorderSizePixel = 0
 	main.Parent = PageLocation
 	Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
-	registerMenuSurface(main, 0, nil, 0)
+	registerMenuTransparencyTarget(main, 0)
 
 	local function makeButton(parent, text, color, size, position)
 		local b = Instance.new("TextButton")
@@ -1339,8 +1324,6 @@ do
 		b.AutoButtonColor = true
 		b.Parent = parent
 		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
-		registerMenuSurface(b, 0, nil, 0)
-		registerTextObject(b, 0.15)
 		return b
 	end
 
@@ -1354,7 +1337,6 @@ do
 	title.TextSize = 16
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.Parent = main
-	registerTextObject(title, 0.15)
 
 	local list = Instance.new("ScrollingFrame")
 	list.Position = UDim2.fromOffset(10, 55)
@@ -1380,7 +1362,6 @@ do
 	status.TextSize = 11
 	status.TextXAlignment = Enum.TextXAlignment.Left
 	status.Parent = main
-	registerTextObject(status, 0.15)
 
 	local autoButton = makeButton(main, "AUTO TP: OFF", Color3.fromRGB(20, 110, 65), UDim2.new(0.48, -5, 0, 35), UDim2.new(0, 10, 1, -160))
 	local repeatButton = makeButton(main, "REPEAT: OFF", Color3.fromRGB(75, 75, 95), UDim2.new(0.48, -5, 0, 35), UDim2.new(0.52, 0, 1, -160))
@@ -1464,7 +1445,6 @@ do
 			card.BorderSizePixel = 0
 			card.Parent = list
 			Instance.new("UICorner", card).CornerRadius = UDim.new(0, 7)
-			registerMenuSurface(card, 0, nil, 0)
 
 			local name = Instance.new("TextBox")
 			name.Size = UDim2.new(1, -15, 0, 25)
@@ -1477,7 +1457,6 @@ do
 			name.TextXAlignment = Enum.TextXAlignment.Left
 			name.ClearTextOnFocus = false
 			name.Parent = card
-			registerTextObject(name, 0.15)
 
 			name.FocusLost:Connect(function()
 				local newName = name.Text:gsub("^LOCATION %d+ %- ", ""):gsub("^%s*(.-)%s*$", "%1")
@@ -1495,7 +1474,6 @@ do
 			distance.TextSize = 12
 			distance.Text = "Distance: -- studs"
 			distance.Parent = card
-			registerTextObject(distance, 0.15)
 
 			local tp = makeButton(card, "TP", Color3.fromRGB(20, 120, 65), UDim2.new(0.47, -5, 0, 30), UDim2.new(0, 7, 1, -35))
 			local delete = makeButton(card, "DELETE", Color3.fromRGB(155, 35, 40), UDim2.new(0.47, -5, 0, 30), UDim2.new(0.53, 0, 1, -35))
@@ -1524,7 +1502,6 @@ do
 				end
 			end)
 		end
-		applyMenuOpacityPercent(Config.menuOpacityPercent)
 	end
 
 	save.MouseButton1Click:Connect(function()
@@ -1537,15 +1514,15 @@ do
 	end)
 
 	local fileFrame = Instance.new("Frame")
-	fileFrame.Size = UDim2.fromOffset(330, 330)
-	fileFrame.Position = UDim2.new(0.5, -165, 0.5, -165)
+	fileFrame.Size = UDim2.fromOffset(330, 340)
+	fileFrame.Position = UDim2.new(0.5, -165, 0.5, -170)
 	fileFrame.BackgroundColor3 = Color3.fromRGB(15, 25, 42)
 	fileFrame.BorderSizePixel = 0
 	fileFrame.Visible = false
 	fileFrame.ZIndex = 20
 	fileFrame.Parent = PageLocation
 	Instance.new("UICorner", fileFrame).CornerRadius = UDim.new(0, 10)
-	registerMenuSurface(fileFrame, 0, nil, 0)
+	registerMenuTransparencyTarget(fileFrame, 0)
 
 	local fileTitle = Instance.new("TextLabel")
 	fileTitle.Size = UDim2.new(1, -20, 0, 35)
@@ -1554,13 +1531,13 @@ do
 	fileTitle.Text = "LOCATION FILE MANAGER"
 	fileTitle.TextColor3 = Color3.fromRGB(80, 170, 255)
 	fileTitle.Font = Enum.Font.GothamBold
-	fileTitle.TextSize = 14
+	fileTitle.TextSize = 13
+	fileTitle.TextWrapped = true
 	fileTitle.ZIndex = 21
 	fileTitle.Parent = fileFrame
-	registerTextObject(fileTitle, 0.15)
 
 	local fileBox = Instance.new("TextBox")
-	fileBox.Size = UDim2.new(1, -20, 1, -120)
+	fileBox.Size = UDim2.new(1, -20, 1, -132)
 	fileBox.Position = UDim2.fromOffset(10, 45)
 	fileBox.BackgroundColor3 = Color3.fromRGB(25, 38, 58)
 	fileBox.TextColor3 = Color3.new(1, 1, 1)
@@ -1577,15 +1554,29 @@ do
 	fileBox.ZIndex = 21
 	fileBox.Parent = fileFrame
 	Instance.new("UICorner", fileBox).CornerRadius = UDim.new(0, 5)
-	registerMenuSurface(fileBox, 0, nil, 0)
-	registerTextObject(fileBox, 0.15)
 
-	local actionButton = makeButton(fileFrame, "SELECT ALL", Color3.fromRGB(20, 110, 170), UDim2.new(0.48, -5, 0, 32), UDim2.new(0, 10, 1, -67))
-	actionButton.ZIndex = 22
-	local importButton = makeButton(fileFrame, "IMPORT", Color3.fromRGB(20, 130, 75), UDim2.new(0.48, -5, 0, 32), UDim2.new(0.52, 0, 1, -67))
+	-- SAVE FILE mode buttons: SELECT ALL + COPY
+	local selectAllButton = makeButton(fileFrame, "SELECT ALL", Color3.fromRGB(20, 110, 170), UDim2.new(0.48, -5, 0, 32), UDim2.new(0, 10, 1, -74))
+	selectAllButton.ZIndex = 22
+	local copyButton = makeButton(fileFrame, "COPY", Color3.fromRGB(35, 130, 195), UDim2.new(0.48, -5, 0, 32), UDim2.new(0.52, 0, 1, -74))
+	copyButton.ZIndex = 22
+
+	-- OPEN FILE mode buttons: PASTE + IMPORT
+	local pasteButton = makeButton(fileFrame, "PASTE", Color3.fromRGB(45, 115, 185), UDim2.new(0.48, -5, 0, 32), UDim2.new(0, 10, 1, -74))
+	pasteButton.ZIndex = 22
+	local importButton = makeButton(fileFrame, "IMPORT", Color3.fromRGB(20, 130, 75), UDim2.new(0.48, -5, 0, 32), UDim2.new(0.52, 0, 1, -74))
 	importButton.ZIndex = 22
-	local cancelButton = makeButton(fileFrame, "CLOSE", Color3.fromRGB(145, 40, 45), UDim2.new(1, -20, 0, 25), UDim2.new(0, 10, 1, -30))
+
+	local cancelButton = makeButton(fileFrame, "CLOSE", Color3.fromRGB(145, 40, 45), UDim2.new(1, -20, 0, 26), UDim2.new(0, 10, 1, -34))
 	cancelButton.ZIndex = 22
+
+	local function selectAllInBox()
+		fileBox:CaptureFocus()
+		task.defer(function()
+			fileBox.SelectionStart = 1
+			fileBox.CursorPosition = #fileBox.Text + 1
+		end)
+	end
 
 	saveFile.MouseButton1Click:Connect(function()
 		local data = { version = 1, locations = {} }
@@ -1593,27 +1584,58 @@ do
 			table.insert(data.locations, { name = loc.name, x = loc.position.X, y = loc.position.Y, z = loc.position.Z })
 		end
 		fileBox.Text = HttpService:JSONEncode(data)
-		fileTitle.Text = "EXPORT - SELECT ALL AND COPY"
-		actionButton.Visible = true
+		fileTitle.Text = "EXPORT - SELECT ALL / COPY"
+		selectAllButton.Visible = true
+		copyButton.Visible = true
+		pasteButton.Visible = false
 		importButton.Visible = false
 		fileFrame.Visible = true
 	end)
 
 	openFile.MouseButton1Click:Connect(function()
 		fileBox.Text = ""
-		fileTitle.Text = "IMPORT - PASTE TXT CONTENTS"
-		actionButton.Visible = false
+		fileTitle.Text = "IMPORT - PASTE CONTENTS & CLICK IMPORT"
+		selectAllButton.Visible = false
+		copyButton.Visible = false
+		pasteButton.Visible = true
 		importButton.Visible = true
 		fileFrame.Visible = true
+		fileBox:CaptureFocus()
 	end)
 
-	actionButton.MouseButton1Click:Connect(function()
-		fileBox:CaptureFocus()
-		task.defer(function()
-			fileBox.SelectionStart = 1
-			fileBox.CursorPosition = #fileBox.Text + 1
-		end)
-		fileTitle.Text = "TEXT SELECTED - PRESS CTRL+C"
+	selectAllButton.MouseButton1Click:Connect(function()
+		selectAllInBox()
+		fileTitle.Text = "ALL TEXT SELECTED - PRESS CTRL+C OR COPY"
+	end)
+
+	copyButton.MouseButton1Click:Connect(function()
+		selectAllInBox()
+		local copiedViaExecutor = false
+		if typeof(setclipboard) == "function" then
+			copiedViaExecutor = pcall(setclipboard, fileBox.Text)
+		end
+		if copiedViaExecutor then
+			fileTitle.Text = "COPIED TO CLIPBOARD!"
+		else
+			fileTitle.Text = "SELECTED ALL - PRESS CTRL+C TO COPY"
+		end
+	end)
+
+	pasteButton.MouseButton1Click:Connect(function()
+		local pastedText = nil
+		if typeof(getclipboard) == "function" then
+			local ok, clip = pcall(getclipboard)
+			if ok and type(clip) == "string" and #clip > 0 then
+				pastedText = clip
+			end
+		end
+		if pastedText then
+			fileBox.Text = pastedText
+			fileTitle.Text = "PASTED - CLICK IMPORT TO LOAD"
+		else
+			fileBox:CaptureFocus()
+			fileTitle.Text = "PRESS CTRL+V IN BOX, THEN CLICK IMPORT"
+		end
 	end)
 
 	importButton.MouseButton1Click:Connect(function()
@@ -1814,7 +1836,7 @@ do
 	local stroke = Instance.new("UIStroke", Main)
 	stroke.Color = Color3.fromRGB(80, 145, 220)
 	stroke.Thickness = 2
-	registerMenuSurface(Main, 0, stroke, 0)
+	registerMenuTransparencyTarget(Main, 0)
 
 	local Header = Instance.new("TextLabel")
 	Header.Size = UDim2.new(1, 0, 0, 40)
@@ -1826,12 +1848,10 @@ do
 	Header.TextXAlignment = Enum.TextXAlignment.Left
 	Header.Parent = Main
 	Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 10)
-	registerMenuSurface(Header, 0, nil, 0)
-	registerTextObject(Header, 0.15)
 
 	local ContentContainer = Instance.new("Frame")
 	ContentContainer.Size = UDim2.new(1, 0, 1, -40)
-	ContentContainer.Position = UDim2.new(0, 0, 0, 40)
+	ContentContainer.Position = UDim2.fromOffset(0, 40)
 	ContentContainer.BackgroundTransparency = 1
 	ContentContainer.Parent = Main
 
@@ -1847,8 +1867,6 @@ do
 		b.TextSize = 13
 		b.Parent = ContentContainer
 		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
-		registerMenuSurface(b, 0, nil, 0)
-		registerTextObject(b, 0.15)
 		return b
 	end
 
@@ -1865,23 +1883,34 @@ do
 	Info.TextSize = 10
 	Info.TextWrapped = true
 	Info.Parent = ContentContainer
-	registerTextObject(Info, 0.15)
 
 	local function UpdateButton(button, name, enabled)
 		button.Text = name .. (enabled and " : ON" or " : OFF")
 		button.BackgroundColor3 = enabled and Color3.fromRGB(25, 135, 85) or Color3.fromRGB(53, 59, 70)
 	end
 
-	FPSButton.MouseButton1Click:Connect(function()
-		State.FPS = not State.FPS
+	Actions.setFPSBoost = function(forceState)
+		local target = (type(forceState) == "boolean") and forceState or (not State.FPS)
+		State.FPS = target
 		if State.FPS then ApplyFPS() else Restore() end
 		UpdateButton(FPSButton, "FPS BOOST + HIDE AVATARS", State.FPS)
+		notifyFeatureState("FPS_BOOST", State.FPS)
+	end
+
+	Actions.setWhiteScreen = function(forceState)
+		local target = (type(forceState) == "boolean") and forceState or (not State.WHITE)
+		State.WHITE = target
+		White.Visible = State.WHITE
+		UpdateButton(WhiteButton, "WHITE SCREEN", State.WHITE)
+		notifyFeatureState("WHITE_SCREEN", State.WHITE)
+	end
+
+	FPSButton.MouseButton1Click:Connect(function()
+		Actions.setFPSBoost()
 	end)
 
 	WhiteButton.MouseButton1Click:Connect(function()
-		State.WHITE = not State.WHITE
-		White.Visible = State.WHITE
-		UpdateButton(WhiteButton, "WHITE SCREEN", State.WHITE)
+		Actions.setWhiteScreen()
 	end)
 
 	workspace.DescendantAdded:Connect(function(obj)
@@ -1925,7 +1954,7 @@ do
 	local outline = Instance.new("UIStroke", main)
 	outline.Color = Color3.fromRGB(75, 95, 125)
 	outline.Thickness = 1.5
-	registerMenuSurface(main, 0, outline, 0)
+	registerMenuTransparencyTarget(main, 0)
 
 	local header = Instance.new("Frame")
 	header.Size = UDim2.new(1, 0, 0, 38)
@@ -1933,7 +1962,6 @@ do
 	header.BorderSizePixel = 0
 	header.Parent = main
 	Instance.new("UICorner", header).CornerRadius = UDim.new(0, 10)
-	registerMenuSurface(header, 0, nil, 0)
 
 	local title = Instance.new("TextLabel")
 	title.Size = UDim2.new(1, -24, 1, 0)
@@ -1945,7 +1973,6 @@ do
 	title.TextSize = 14
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.Parent = header
-	registerTextObject(title, 0.15)
 
 	local content = Instance.new("Frame")
 	content.Position = UDim2.fromOffset(12, 48)
@@ -1964,8 +1991,6 @@ do
 		b.TextSize = 13
 		b.Parent = content
 		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
-		registerMenuSurface(b, 0, nil, 0)
-		registerTextObject(b, 0.15)
 		return b
 	end
 
@@ -1981,7 +2006,6 @@ do
 	status.Font = Enum.Font.Gotham
 	status.TextSize = 11
 	status.Parent = content
-	registerTextObject(status, 0.15)
 
 	local busy = false
 	local function setStatus(message)
@@ -2084,7 +2108,7 @@ do
 	main.BorderSizePixel = 0
 	main.Parent = PagePlayer
 	Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
-	registerMenuSurface(main, 0, nil, 0)
+	registerMenuTransparencyTarget(main, 0)
 
 	local function button(parent, text, color, size, pos)
 		local b = Instance.new("TextButton")
@@ -2097,8 +2121,6 @@ do
 		b.TextSize = 12
 		b.Parent = parent
 		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
-		registerMenuSurface(b, 0, nil, 0)
-		registerTextObject(b, 0.15)
 		return b
 	end
 
@@ -2112,7 +2134,6 @@ do
 	title.TextSize = 17
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.Parent = main
-	registerTextObject(title, 0.15)
 
 	local count = Instance.new("TextLabel")
 	count.Position = UDim2.fromOffset(12, 38)
@@ -2124,7 +2145,6 @@ do
 	count.TextWrapped = true
 	count.TextSize = 11
 	count.Parent = main
-	registerTextObject(count, 0.15)
 
 	local list = Instance.new("ScrollingFrame")
 	list.Name = "PlayerListScroll"
@@ -2154,7 +2174,6 @@ do
 	distanceLabel.Font = Enum.Font.GothamBold
 	distanceLabel.TextSize = 12
 	distanceLabel.Parent = main
-	registerTextObject(distanceLabel, 0.15)
 
 	local slider = Instance.new("TextBox")
 	slider.Position = UDim2.new(0, 12, 1, -142)
@@ -2166,8 +2185,6 @@ do
 	slider.TextSize = 12
 	slider.Parent = main
 	Instance.new("UICorner", slider).CornerRadius = UDim.new(0, 5)
-	registerMenuSurface(slider, 0, nil, 0)
-	registerTextObject(slider, 0.15)
 
 	local espToggle = button(main, "ESP SYSTEM: ON", Color3.fromRGB(35, 140, 75), UDim2.new(1, -24, 0, 26), UDim2.new(0, 12, 1, -112))
 	local reload = button(main, "RELOAD PLAYER LIST", Color3.fromRGB(20, 85, 155), UDim2.new(1, -24, 0, 26), UDim2.new(0, 12, 1, -82))
@@ -2418,7 +2435,6 @@ do
 			card.LayoutOrder = index
 			card.Parent = list
 			Instance.new("UICorner", card).CornerRadius = UDim.new(0, 7)
-			registerMenuSurface(card, 0, nil, 0)
 
 			local name = Instance.new("TextLabel")
 			name.Position = UDim2.fromOffset(9, 4)
@@ -2430,7 +2446,6 @@ do
 			name.Font = Enum.Font.GothamBold
 			name.TextSize = 13
 			name.Parent = card
-			registerTextObject(name, 0.15)
 
 			local userLabel = Instance.new("TextLabel")
 			userLabel.Position = UDim2.fromOffset(9, 22)
@@ -2442,7 +2457,6 @@ do
 			userLabel.Font = Enum.Font.Gotham
 			userLabel.TextSize = 11
 			userLabel.Parent = card
-			registerTextObject(userLabel, 0.15)
 
 			local idLabel = Instance.new("TextLabel")
 			idLabel.Position = UDim2.fromOffset(9, 38)
@@ -2454,7 +2468,6 @@ do
 			idLabel.Font = Enum.Font.Gotham
 			idLabel.TextSize = 10
 			idLabel.Parent = card
-			registerTextObject(idLabel, 0.15)
 
 			local isPlrESPOn = ESPAllEnabled or (ESPTargets[plr] == true)
 			local esp = button(
@@ -2494,7 +2507,6 @@ do
 			Cards[plr] = card
 		end
 		updatePlayerHotkeyHeaderText()
-		applyMenuOpacityPercent(Config.menuOpacityPercent)
 	end
 
 	reload.MouseButton1Click:Connect(function()
@@ -2610,6 +2622,846 @@ do
 	refresh()
 end
 
+--================ AUTO CLICK MODULE (INTEGRATED AT BOTTOM) ================
+do
+	local overlayGui = Instance.new("ScreenGui")
+	overlayGui.Name = "DarkminkAutoClickOverlayGui"
+	overlayGui.ResetOnSpawn = false
+	overlayGui.IgnoreGuiInset = true
+	overlayGui.DisplayOrder = 1002
+	overlayGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	overlayGui.Parent = PlayerGui
+
+	local displayClickDelay = 0.10
+	local markerScalePercent = 25
+	local MIN_MARKER_SIZE = 12
+	local MAX_MARKER_SIZE = 65
+	local CENTER_DOT_SIZE = 10
+	local MAX_CLICKS_PER_FRAME = 10
+
+	local customHotkey = Enum.KeyCode.F6
+	local listeningForHotkey = false
+	local hotkeySlowModeActive = false
+	local pooledStopBoostRemaining = 0
+	local commandLock = false
+	local autoClickMasterActive = false
+
+	local mice = {}
+	local mouseCounter = 0
+
+	local function computeMarkerPixelSize(percent)
+		local clamped = math.clamp(percent, 10, 100)
+		local alpha = (clamped - 10) / 90
+		return math.floor(MIN_MARKER_SIZE + (MAX_MARKER_SIZE - MIN_MARKER_SIZE) * alpha + 0.5)
+	end
+
+	local function clampCenterToScreen(cx, cy, px)
+		local half = px * 0.5
+		local screenW = math.max(px, overlayGui.AbsoluteSize.X)
+		local screenH = math.max(px, overlayGui.AbsoluteSize.Y)
+		local clampedX = math.clamp(cx, half, screenW - half)
+		local clampedY = math.clamp(cy, half, screenH - half)
+		return clampedX, clampedY
+	end
+
+	local function getEffectiveDelay()
+		if hotkeySlowModeActive or pooledStopBoostRemaining > 0 then
+			return 1
+		end
+		return displayClickDelay
+	end
+
+	local function runExclusiveCommand(fn)
+		commandLock = true
+		local ok, err = pcall(fn)
+		task.defer(function()
+			commandLock = false
+		end)
+		if not ok then
+			warn("AutoClicker Command Error:", err)
+		end
+	end
+
+	local ClickDispatcher = {}
+
+	local function isSelectableGuiButton(obj)
+		return obj:IsA("GuiButton") and obj.Active and obj.Visible
+	end
+
+	local function fireGuiButtonSignals(guiObj)
+		pcall(function()
+			if typeof(firesignal) == "function" then
+				firesignal(guiObj.MouseButton1Down)
+				firesignal(guiObj.MouseButton1Up)
+				firesignal(guiObj.MouseButton1Click)
+				firesignal(guiObj.Activated)
+			end
+		end)
+
+		pcall(function()
+			if typeof(getconnections) == "function" then
+				for _, sig in ipairs({ guiObj.MouseButton1Down, guiObj.MouseButton1Click, guiObj.Activated }) do
+					for _, conn in ipairs(getconnections(sig)) do
+						if conn.Function then
+							task.spawn(conn.Function)
+						end
+					end
+				end
+			end
+		end)
+	end
+
+	function ClickDispatcher.DispatchGuiAt(x, y)
+		local inset = GuiService:GetGuiInset()
+		local candidates = {
+			Vector2.new(x, y),
+			Vector2.new(math.max(0, x - inset.X), math.max(0, y - inset.Y)),
+		}
+
+		local triggered = {}
+		for _, pt in ipairs(candidates) do
+			local ok, guis = pcall(function()
+				return PlayerGui:GetGuiObjectsAtPosition(pt.X, pt.Y)
+			end)
+			if ok and type(guis) == "table" then
+				for _, guiObj in ipairs(guis) do
+					if not triggered[guiObj]
+						and not guiObj:IsDescendantOf(MasterGui)
+						and not guiObj:IsDescendantOf(overlayGui)
+						and guiObj.Name ~= "DarkminkQuickKeyBarGui"
+						and isSelectableGuiButton(guiObj) then
+						triggered[guiObj] = true
+						fireGuiButtonSignals(guiObj)
+					end
+				end
+			end
+		end
+	end
+
+	function ClickDispatcher.DispatchHardwareInput(x, y)
+		if not VirtualInputManager then
+			return
+		end
+
+		local inset = GuiService:GetGuiInset()
+		local targetX = math.max(0, x - inset.X)
+		local targetY = math.max(0, y - inset.Y)
+
+		pcall(function()
+			VirtualInputManager:SendMouseMoveEvent(targetX, targetY, game)
+		end)
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(targetX, targetY, 0, true, game, 1)
+		end)
+		task.defer(function()
+			if commandLock then
+				return
+			end
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(targetX, targetY, 0, false, game, 1)
+			end)
+		end)
+	end
+
+	function ClickDispatcher.DispatchWorldAt(x, y)
+		pcall(function()
+			local character = LocalPlayer.Character
+			if character then
+				local tool = character:FindFirstChildOfClass("Tool")
+				if tool and tool.Enabled then
+					tool:Activate()
+				end
+			end
+		end)
+
+		pcall(function()
+			local camera = Workspace.CurrentCamera
+			if camera then
+				local ray = camera:ViewportPointToRay(x, y)
+				local hit = Workspace:Raycast(ray.Origin, ray.Direction * 500)
+				if hit and hit.Instance then
+					local cd = hit.Instance:FindFirstChildOfClass("ClickDetector")
+						or (hit.Instance.Parent and hit.Instance.Parent:FindFirstChildOfClass("ClickDetector"))
+					if cd and typeof(fireclickdetector) == "function" then
+						fireclickdetector(cd, 0, LocalPlayer)
+					end
+				end
+			end
+		end)
+	end
+
+	function ClickDispatcher.ClickAt(x, y)
+		if commandLock or not autoClickMasterActive then
+			return
+		end
+		ClickDispatcher.DispatchGuiAt(x, y)
+		ClickDispatcher.DispatchHardwareInput(x, y)
+		ClickDispatcher.DispatchWorldAt(x, y)
+	end
+
+	local panelFrame = Instance.new("Frame")
+	panelFrame.Name = "AutoClickPanel"
+	panelFrame.Size = UDim2.new(1, -20, 1, -20)
+	panelFrame.Position = UDim2.fromOffset(10, 10)
+	panelFrame.BackgroundColor3 = Color3.fromRGB(16, 25, 42)
+	panelFrame.BorderSizePixel = 0
+	panelFrame.Parent = PageAutoClick
+	Instance.new("UICorner", panelFrame).CornerRadius = UDim.new(0, 10)
+	registerMenuTransparencyTarget(panelFrame, 0)
+
+	local speedBar = Instance.new("Frame")
+	speedBar.Name = "SpeedBar"
+	speedBar.Size = UDim2.new(1, -16, 0, 36)
+	speedBar.Position = UDim2.fromOffset(8, 8)
+	speedBar.BackgroundColor3 = Color3.fromRGB(26, 39, 62)
+	speedBar.BorderSizePixel = 0
+	speedBar.Parent = panelFrame
+	Instance.new("UICorner", speedBar).CornerRadius = UDim.new(0, 7)
+
+	local speedLabel = Instance.new("TextLabel")
+	speedLabel.Size = UDim2.new(0.35, 0, 1, 0)
+	speedLabel.Position = UDim2.fromOffset(8, 0)
+	speedLabel.BackgroundTransparency = 1
+	speedLabel.Text = "Delay click:"
+	speedLabel.TextColor3 = Color3.fromRGB(235, 238, 245)
+	speedLabel.Font = Enum.Font.GothamSemibold
+	speedLabel.TextSize = 12
+	speedLabel.TextXAlignment = Enum.TextXAlignment.Left
+	speedLabel.Parent = speedBar
+
+	local speedBox = Instance.new("TextBox")
+	speedBox.Size = UDim2.new(0.20, 0, 1, -8)
+	speedBox.Position = UDim2.new(0.35, 0, 0, 4)
+	speedBox.BackgroundColor3 = Color3.fromRGB(12, 19, 33)
+	speedBox.Text = tostring(displayClickDelay)
+	speedBox.TextColor3 = Color3.fromRGB(120, 235, 160)
+	speedBox.Font = Enum.Font.GothamBold
+	speedBox.TextSize = 12
+	speedBox.ClearTextOnFocus = false
+	speedBox.Parent = speedBar
+	Instance.new("UICorner", speedBox).CornerRadius = UDim.new(0, 5)
+
+	local hotkeyBtn = Instance.new("TextButton")
+	hotkeyBtn.Name = "HotkeyBtn"
+	hotkeyBtn.Size = UDim2.new(0.42, 0, 1, -8)
+	hotkeyBtn.Position = UDim2.new(0.565, 0, 0, 4)
+	hotkeyBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 165)
+	hotkeyBtn.Text = "Hotkey: " .. customHotkey.Name
+	hotkeyBtn.TextColor3 = Color3.new(1, 1, 1)
+	hotkeyBtn.Font = Enum.Font.GothamBold
+	hotkeyBtn.TextSize = 11
+	hotkeyBtn.Parent = speedBar
+	Instance.new("UICorner", hotkeyBtn).CornerRadius = UDim.new(0, 5)
+
+	local function refreshHotkeyButtonVisual()
+		if listeningForHotkey then
+			hotkeyBtn.Text = "Press key..."
+			hotkeyBtn.BackgroundColor3 = Color3.fromRGB(220, 155, 30)
+		elseif hotkeySlowModeActive then
+			hotkeyBtn.Text = customHotkey.Name .. ": 1s (ON)"
+			hotkeyBtn.BackgroundColor3 = Color3.fromRGB(210, 110, 35)
+		else
+			hotkeyBtn.Text = "Hotkey: " .. customHotkey.Name
+			hotkeyBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 165)
+		end
+	end
+
+	local function applySpeed()
+		local raw = speedBox.Text:gsub(",", ".")
+		local num = tonumber(raw)
+		if num and num >= 0.01 and num <= 60 then
+			displayClickDelay = num
+		end
+		speedBox.Text = tostring(displayClickDelay)
+	end
+
+	speedBox.FocusLost:Connect(applySpeed)
+
+	hotkeyBtn.MouseButton1Click:Connect(function()
+		listeningForHotkey = not listeningForHotkey
+		refreshHotkeyButtonVisual()
+	end)
+
+	local listScroll = Instance.new("ScrollingFrame")
+	listScroll.Name = "MouseList"
+	listScroll.Size = UDim2.new(1, -16, 1, -178)
+	listScroll.Position = UDim2.fromOffset(8, 50)
+	listScroll.BackgroundColor3 = Color3.fromRGB(12, 19, 33)
+	listScroll.BorderSizePixel = 0
+	listScroll.ScrollBarThickness = 6
+	listScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	listScroll.Parent = panelFrame
+	Instance.new("UICorner", listScroll).CornerRadius = UDim.new(0, 8)
+
+	local listLayout = Instance.new("UIListLayout")
+	listLayout.Padding = UDim.new(0, 6)
+	listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	listLayout.Parent = listScroll
+
+	listLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+		listScroll.CanvasSize = UDim2.new(0, 0, 0, listLayout.AbsoluteContentSize.Y + 12)
+	end)
+
+	local bottomArea = Instance.new("Frame")
+	bottomArea.Name = "BottomArea"
+	bottomArea.Size = UDim2.new(1, -16, 0, 120)
+	bottomArea.Position = UDim2.new(0, 8, 1, -124)
+	bottomArea.BackgroundTransparency = 1
+	bottomArea.Parent = panelFrame
+
+	local sizeBar = Instance.new("Frame")
+	sizeBar.Name = "SquareSizeBar"
+	sizeBar.Size = UDim2.new(1, 0, 0, 38)
+	sizeBar.Position = UDim2.new(0, 0, 0, 0)
+	sizeBar.BackgroundColor3 = Color3.fromRGB(26, 39, 62)
+	sizeBar.BorderSizePixel = 0
+	sizeBar.Parent = bottomArea
+	Instance.new("UICorner", sizeBar).CornerRadius = UDim.new(0, 7)
+
+	local sizeTitle = Instance.new("TextLabel")
+	sizeTitle.Size = UDim2.new(0.36, 0, 1, 0)
+	sizeTitle.Position = UDim2.fromOffset(8, 0)
+	sizeTitle.BackgroundTransparency = 1
+	sizeTitle.Text = "Khối vuông: " .. markerScalePercent .. "%"
+	sizeTitle.TextColor3 = Color3.fromRGB(235, 240, 250)
+	sizeTitle.Font = Enum.Font.GothamBold
+	sizeTitle.TextSize = 11
+	sizeTitle.TextXAlignment = Enum.TextXAlignment.Left
+	sizeTitle.Parent = sizeBar
+
+	local sliderTrack = Instance.new("Frame")
+	sliderTrack.Name = "SliderTrack"
+	sliderTrack.Size = UDim2.new(0.45, 0, 0, 8)
+	sliderTrack.Position = UDim2.new(0.37, 0, 0.5, -4)
+	sliderTrack.BackgroundColor3 = Color3.fromRGB(12, 19, 33)
+	sliderTrack.BorderSizePixel = 0
+	sliderTrack.Active = true
+	sliderTrack.Parent = sizeBar
+	Instance.new("UICorner", sliderTrack).CornerRadius = UDim.new(1, 0)
+
+	local sliderFill = Instance.new("Frame")
+	sliderFill.Size = UDim2.new((markerScalePercent - 10) / 90, 0, 1, 0)
+	sliderFill.BackgroundColor3 = Color3.fromRGB(70, 155, 255)
+	sliderFill.BorderSizePixel = 0
+	sliderFill.Parent = sliderTrack
+	Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(1, 0)
+
+	local sliderKnob = Instance.new("Frame")
+	sliderKnob.Size = UDim2.fromOffset(14, 14)
+	sliderKnob.Position = UDim2.new((markerScalePercent - 10) / 90, -7, 0.5, -7)
+	sliderKnob.BackgroundColor3 = Color3.new(1, 1, 1)
+	sliderKnob.BorderSizePixel = 0
+	sliderKnob.Parent = sliderTrack
+	Instance.new("UICorner", sliderKnob).CornerRadius = UDim.new(1, 0)
+
+	local sizeBox = Instance.new("TextBox")
+	sizeBox.Size = UDim2.new(0.14, 0, 0, 24)
+	sizeBox.Position = UDim2.new(0.84, 0, 0.5, -12)
+	sizeBox.BackgroundColor3 = Color3.fromRGB(12, 19, 33)
+	sizeBox.Text = tostring(markerScalePercent)
+	sizeBox.TextColor3 = Color3.fromRGB(130, 200, 255)
+	sizeBox.Font = Enum.Font.GothamBold
+	sizeBox.TextSize = 11
+	sizeBox.ClearTextOnFocus = false
+	sizeBox.Parent = sizeBar
+	Instance.new("UICorner", sizeBox).CornerRadius = UDim.new(0, 5)
+
+	local function updateAllMarkersSize()
+		local px = computeMarkerPixelSize(markerScalePercent)
+		sizeTitle.Text = "Khối vuông: " .. markerScalePercent .. "%"
+		sizeBox.Text = tostring(markerScalePercent)
+
+		local alpha = math.clamp((markerScalePercent - 10) / 90, 0, 1)
+		sliderFill.Size = UDim2.new(alpha, 0, 1, 0)
+		sliderKnob.Position = UDim2.new(alpha, -7, 0.5, -7)
+
+		for _, m in ipairs(mice) do
+			if m and m.alive and m.marker then
+				local cx, cy = clampCenterToScreen(m.centerX, m.centerY, px)
+				m.centerX = cx
+				m.centerY = cy
+				m.marker.Size = UDim2.fromOffset(px, px)
+				m.marker.Position = UDim2.fromOffset(cx - px * 0.5, cy - px * 0.5)
+				if m.centerDot then
+					m.centerDot.Size = UDim2.fromOffset(CENTER_DOT_SIZE, CENTER_DOT_SIZE)
+					m.centerDot.Position = UDim2.new(0.5, -CENTER_DOT_SIZE * 0.5, 0.5, -CENTER_DOT_SIZE * 0.5)
+				end
+			end
+		end
+	end
+
+	local function setScaleFromPercent(pct)
+		local num = tonumber(pct)
+		if not num then
+			sizeBox.Text = tostring(markerScalePercent)
+			return
+		end
+		markerScalePercent = math.clamp(math.floor(num + 0.5), 10, 100)
+		updateAllMarkersSize()
+	end
+
+	do
+		local sliding = false
+		local function applyPointerToSlider(inputPos)
+			local trackAbsPos = sliderTrack.AbsolutePosition.X
+			local trackAbsSize = math.max(1, sliderTrack.AbsoluteSize.X)
+			local ratio = math.clamp((inputPos.X - trackAbsPos) / trackAbsSize, 0, 1)
+			local pct = math.floor(10 + ratio * 90 + 0.5)
+			setScaleFromPercent(pct)
+		end
+
+		sliderTrack.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				sliding = true
+				applyPointerToSlider(input.Position)
+			end
+		end)
+
+		sliderKnob.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				sliding = true
+			end
+		end)
+
+		UserInputService.InputChanged:Connect(function(input)
+			if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				applyPointerToSlider(input.Position)
+			end
+		end)
+
+		UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				sliding = false
+			end
+		end)
+	end
+
+	sizeBox.FocusLost:Connect(function()
+		local raw = sizeBox.Text:gsub("%%", ""):gsub(",", ".")
+		setScaleFromPercent(raw)
+	end)
+
+	local createBtn = Instance.new("TextButton")
+	createBtn.Name = "CreateMouseBtn"
+	createBtn.Size = UDim2.new(1, 0, 0, 34)
+	createBtn.Position = UDim2.new(0, 0, 0, 44)
+	createBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 235)
+	createBtn.Text = "+ CREATE MOUSE"
+	createBtn.TextColor3 = Color3.new(1, 1, 1)
+	createBtn.Font = Enum.Font.GothamBold
+	createBtn.TextSize = 13
+	createBtn.Parent = bottomArea
+	Instance.new("UICorner", createBtn).CornerRadius = UDim.new(0, 7)
+
+	local runAllBtn = Instance.new("TextButton")
+	runAllBtn.Name = "RunAllBtn"
+	runAllBtn.Size = UDim2.new(0.49, 0, 0, 34)
+	runAllBtn.Position = UDim2.new(0, 0, 0, 84)
+	runAllBtn.BackgroundColor3 = Color3.fromRGB(36, 165, 92)
+	runAllBtn.Text = "RUN ALL MOUSE"
+	runAllBtn.TextColor3 = Color3.new(1, 1, 1)
+	runAllBtn.Font = Enum.Font.GothamBold
+	runAllBtn.TextSize = 12
+	runAllBtn.Parent = bottomArea
+	Instance.new("UICorner", runAllBtn).CornerRadius = UDim.new(0, 7)
+
+	local stopAllBtn = Instance.new("TextButton")
+	stopAllBtn.Name = "StopAllBtn"
+	stopAllBtn.Size = UDim2.new(0.49, 0, 0, 34)
+	stopAllBtn.Position = UDim2.new(0.51, 0, 0, 84)
+	stopAllBtn.BackgroundColor3 = Color3.fromRGB(205, 58, 68)
+	stopAllBtn.Text = "STOP ALL MOUSE"
+	stopAllBtn.TextColor3 = Color3.new(1, 1, 1)
+	stopAllBtn.Font = Enum.Font.GothamBold
+	stopAllBtn.TextSize = 12
+	stopAllBtn.Parent = bottomArea
+	Instance.new("UICorner", stopAllBtn).CornerRadius = UDim.new(0, 7)
+
+	local function syncOverlayVisibility()
+		overlayGui.Enabled = autoClickMasterActive
+	end
+
+	local function createMouse()
+		mouseCounter += 1
+		local fixedNumber = mouseCounter
+		local defaultName = "Mouse " .. fixedNumber
+		local initSize = computeMarkerPixelSize(markerScalePercent)
+		local initTopLeftX = 120 + ((fixedNumber - 1) * 26) % 280
+		local initTopLeftY = 140 + ((fixedNumber - 1) * 26) % 220
+		local initCx, initCy = clampCenterToScreen(
+			initTopLeftX + initSize * 0.5,
+			initTopLeftY + initSize * 0.5,
+			initSize
+		)
+
+		local mouseData = {
+			number = fixedNumber,
+			name = defaultName,
+			running = false,
+			alive = true,
+			timer = 0,
+			centerX = initCx,
+			centerY = initCy,
+			marker = nil,
+			centerDot = nil,
+			row = nil,
+			setRunning = nil,
+			destroy = nil,
+		}
+
+		local marker = Instance.new("Frame")
+		marker.Name = "MouseMarker_" .. fixedNumber
+		marker.Size = UDim2.fromOffset(initSize, initSize)
+		marker.Position = UDim2.fromOffset(initCx - initSize * 0.5, initCy - initSize * 0.5)
+		marker.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		marker.BackgroundTransparency = 0.75
+		marker.BorderSizePixel = 0
+		marker.Active = true
+		marker.Parent = overlayGui
+		Instance.new("UICorner", marker).CornerRadius = UDim.new(0, 8)
+
+		local centerDot = Instance.new("Frame")
+		centerDot.Name = "RedCenter"
+		centerDot.Size = UDim2.fromOffset(CENTER_DOT_SIZE, CENTER_DOT_SIZE)
+		centerDot.Position = UDim2.new(0.5, -CENTER_DOT_SIZE * 0.5, 0.5, -CENTER_DOT_SIZE * 0.5)
+		centerDot.BackgroundColor3 = Color3.fromRGB(255, 35, 35)
+		centerDot.BorderSizePixel = 0
+		centerDot.Parent = marker
+		Instance.new("UICorner", centerDot).CornerRadius = UDim.new(1, 0)
+
+		local miniTag = Instance.new("TextLabel")
+		miniTag.Size = UDim2.new(1, 28, 0, 16)
+		miniTag.Position = UDim2.fromOffset(-14, -18)
+		miniTag.BackgroundTransparency = 1
+		miniTag.Text = defaultName
+		miniTag.TextColor3 = Color3.new(1, 1, 1)
+		miniTag.TextStrokeTransparency = 0.25
+		miniTag.Font = Enum.Font.GothamBold
+		miniTag.TextSize = 11
+		miniTag.Parent = marker
+
+		do
+			local dragging = false
+			local dragStart, startCenterX, startCenterY
+
+			marker.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+					dragging = true
+					dragStart = input.Position
+					startCenterX = mouseData.centerX
+					startCenterY = mouseData.centerY
+				end
+			end)
+
+			UserInputService.InputChanged:Connect(function(input)
+				if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+					local delta = input.Position - dragStart
+					local px = computeMarkerPixelSize(markerScalePercent)
+					local cx, cy = clampCenterToScreen(startCenterX + delta.X, startCenterY + delta.Y, px)
+					mouseData.centerX = cx
+					mouseData.centerY = cy
+					marker.Position = UDim2.fromOffset(cx - px * 0.5, cy - px * 0.5)
+				end
+			end)
+
+			UserInputService.InputEnded:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+					dragging = false
+				end
+			end)
+		end
+
+		local row = Instance.new("Frame")
+		row.Name = "MouseRow_" .. fixedNumber
+		row.Size = UDim2.new(1, -12, 0, 36)
+		row.BackgroundColor3 = Color3.fromRGB(26, 39, 62)
+		row.BorderSizePixel = 0
+		row.LayoutOrder = fixedNumber
+		row.Parent = listScroll
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+		local nameBox = Instance.new("TextBox")
+		nameBox.Size = UDim2.new(0.40, 0, 1, -8)
+		nameBox.Position = UDim2.fromOffset(6, 4)
+		nameBox.BackgroundColor3 = Color3.fromRGB(12, 19, 33)
+		nameBox.Text = defaultName
+		nameBox.TextColor3 = Color3.new(1, 1, 1)
+		nameBox.Font = Enum.Font.GothamSemibold
+		nameBox.TextSize = 12
+		nameBox.ClearTextOnFocus = false
+		nameBox.Parent = row
+		Instance.new("UICorner", nameBox).CornerRadius = UDim.new(0, 5)
+
+		nameBox.FocusLost:Connect(function()
+			local trimmed = nameBox.Text:match("^%s*(.-)%s*$")
+			if trimmed == "" then
+				trimmed = defaultName
+			end
+			mouseData.name = trimmed
+			nameBox.Text = trimmed
+			miniTag.Text = trimmed
+		end)
+
+		local runBtn = Instance.new("TextButton")
+		runBtn.Size = UDim2.new(0.22, 0, 1, -8)
+		runBtn.Position = UDim2.new(0.42, 0, 0, 4)
+		runBtn.BackgroundColor3 = Color3.fromRGB(36, 165, 92)
+		runBtn.Text = "Run"
+		runBtn.TextColor3 = Color3.new(1, 1, 1)
+		runBtn.Font = Enum.Font.GothamBold
+		runBtn.TextSize = 11
+		runBtn.Parent = row
+		Instance.new("UICorner", runBtn).CornerRadius = UDim.new(0, 5)
+
+		local delBtn = Instance.new("TextButton")
+		delBtn.Size = UDim2.new(0.16, 0, 1, -8)
+		delBtn.Position = UDim2.new(0.655, 0, 0, 4)
+		delBtn.BackgroundColor3 = Color3.fromRGB(185, 52, 62)
+		delBtn.Text = "Del"
+		delBtn.TextColor3 = Color3.new(1, 1, 1)
+		delBtn.Font = Enum.Font.GothamBold
+		delBtn.TextSize = 11
+		delBtn.Parent = row
+		Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 5)
+
+		local findBtn = Instance.new("TextButton")
+		findBtn.Size = UDim2.new(0.155, 0, 1, -8)
+		findBtn.Position = UDim2.new(0.83, 0, 0, 4)
+		findBtn.BackgroundColor3 = Color3.fromRGB(220, 155, 30)
+		findBtn.Text = "Find"
+		findBtn.TextColor3 = Color3.new(1, 1, 1)
+		findBtn.Font = Enum.Font.GothamBold
+		findBtn.TextSize = 11
+		findBtn.Parent = row
+		Instance.new("UICorner", findBtn).CornerRadius = UDim.new(0, 5)
+
+		local function setRunning(state, countAsStopBoost)
+			runExclusiveCommand(function()
+				local wantRunning = (state == true)
+				local wasRunning = mouseData.running
+				mouseData.running = wantRunning
+				mouseData.timer = 0
+
+				if wantRunning then
+					runBtn.Text = "Stop"
+					runBtn.BackgroundColor3 = Color3.fromRGB(210, 120, 30)
+				else
+					runBtn.Text = "Run"
+					runBtn.BackgroundColor3 = Color3.fromRGB(36, 165, 92)
+					if countAsStopBoost and wasRunning then
+						pooledStopBoostRemaining += 1
+					end
+				end
+			end)
+		end
+
+		local function destroyMouse()
+			runExclusiveCommand(function()
+				if mouseData.running then
+					pooledStopBoostRemaining += 1
+				end
+				mouseData.alive = false
+				mouseData.running = false
+				for i = #mice, 1, -1 do
+					if mice[i] == mouseData then
+						table.remove(mice, i)
+					end
+				end
+				if marker then marker:Destroy() end
+				if row then row:Destroy() end
+			end)
+		end
+
+		runBtn.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				commandLock = true
+			end
+		end)
+
+		runBtn.MouseButton1Click:Connect(function()
+			setRunning(not mouseData.running, true)
+		end)
+
+		delBtn.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				commandLock = true
+			end
+		end)
+
+		delBtn.MouseButton1Click:Connect(function()
+			destroyMouse()
+		end)
+
+		findBtn.MouseButton1Click:Connect(function()
+			autoClickMasterActive = true
+			syncOverlayVisibility()
+			notifyFeatureState("AUTO_CLICK", true)
+			marker.Visible = true
+			task.spawn(function()
+				local elapsed = 0
+				local toggle = false
+				while elapsed < 2 and mouseData.alive do
+					toggle = not toggle
+					marker.BackgroundTransparency = toggle and 0.25 or 0.85
+					marker.BackgroundColor3 = toggle and Color3.fromRGB(255, 230, 60) or Color3.fromRGB(255, 255, 255)
+					centerDot.Size = UDim2.fromOffset(CENTER_DOT_SIZE, CENTER_DOT_SIZE)
+					centerDot.Position = UDim2.new(0.5, -CENTER_DOT_SIZE * 0.5, 0.5, -CENTER_DOT_SIZE * 0.5)
+					task.wait(0.15)
+					elapsed += 0.15
+				end
+				if mouseData.alive then
+					marker.BackgroundTransparency = 0.75
+					marker.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+					centerDot.Size = UDim2.fromOffset(CENTER_DOT_SIZE, CENTER_DOT_SIZE)
+					centerDot.Position = UDim2.new(0.5, -CENTER_DOT_SIZE * 0.5, 0.5, -CENTER_DOT_SIZE * 0.5)
+				end
+			end)
+		end)
+
+		mouseData.marker = marker
+		mouseData.centerDot = centerDot
+		mouseData.row = row
+		mouseData.setRunning = setRunning
+		mouseData.destroy = destroyMouse
+
+		table.insert(mice, mouseData)
+		return mouseData
+	end
+
+	local function runAllMice()
+		runExclusiveCommand(function()
+			hotkeySlowModeActive = false
+			pooledStopBoostRemaining = 0
+			refreshHotkeyButtonVisual()
+			for _, m in ipairs(mice) do
+				if m and m.alive and m.setRunning then
+					m.running = true
+					m.timer = 0
+					m.setRunning(true, false)
+				end
+			end
+		end)
+	end
+
+	local function stopAllMice()
+		runExclusiveCommand(function()
+			local stoppedCount = 0
+			for _, m in ipairs(mice) do
+				if m and m.alive and m.running then
+					stoppedCount += 1
+					m.running = false
+					m.timer = 0
+					m.setRunning(false, false)
+				end
+			end
+			if stoppedCount > 0 then
+				pooledStopBoostRemaining += stoppedCount
+			end
+		end)
+	end
+
+	Actions.setAutoClick = function(forceState)
+		local target = (type(forceState) == "boolean") and forceState or (not autoClickMasterActive)
+		autoClickMasterActive = target
+		syncOverlayVisibility()
+		if autoClickMasterActive then
+			if #mice == 0 then
+				createMouse()
+			end
+			runAllMice()
+		else
+			stopAllMice()
+		end
+		notifyFeatureState("AUTO_CLICK", autoClickMasterActive)
+	end
+
+	RunService.Heartbeat:Connect(function(dt)
+		local safeDt = math.min(dt, 0.1)
+
+		if pooledStopBoostRemaining > 0 then
+			pooledStopBoostRemaining = math.max(0, pooledStopBoostRemaining - safeDt)
+		end
+
+		if commandLock or not autoClickMasterActive then
+			return
+		end
+
+		local effectiveDelay = getEffectiveDelay()
+		local clicksThisFrame = 0
+
+		for i = #mice, 1, -1 do
+			local m = mice[i]
+			if not m or not m.alive then
+				table.remove(mice, i)
+			elseif m.running and m.marker and m.marker.Visible then
+				m.timer += safeDt
+				while m.running and m.alive and not commandLock and autoClickMasterActive and m.timer >= effectiveDelay and clicksThisFrame < MAX_CLICKS_PER_FRAME do
+					m.timer -= effectiveDelay
+					clicksThisFrame += 1
+					ClickDispatcher.ClickAt(m.centerX, m.centerY)
+				end
+				if clicksThisFrame >= MAX_CLICKS_PER_FRAME then
+					m.timer = math.min(m.timer, effectiveDelay)
+				end
+			end
+		end
+	end)
+
+	createBtn.MouseButton1Click:Connect(function()
+		runExclusiveCommand(function()
+			autoClickMasterActive = true
+			syncOverlayVisibility()
+			createMouse()
+			notifyFeatureState("AUTO_CLICK", true)
+		end)
+	end)
+
+	runAllBtn.MouseButton1Click:Connect(function()
+		autoClickMasterActive = true
+		syncOverlayVisibility()
+		runAllMice()
+		notifyFeatureState("AUTO_CLICK", true)
+	end)
+
+	stopAllBtn.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			commandLock = true
+		end
+	end)
+
+	stopAllBtn.MouseButton1Click:Connect(function()
+		stopAllMice()
+		autoClickMasterActive = false
+		syncOverlayVisibility()
+		notifyFeatureState("AUTO_CLICK", false)
+	end)
+
+	UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if listeningForHotkey then
+			if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
+				customHotkey = input.KeyCode
+				listeningForHotkey = false
+				refreshHotkeyButtonVisual()
+			end
+			return
+		end
+
+		if not gameProcessed and not UserInputService:GetFocusedTextBox() and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == customHotkey then
+			runExclusiveCommand(function()
+				hotkeySlowModeActive = not hotkeySlowModeActive
+				for _, m in ipairs(mice) do
+					if m and m.alive then
+						m.timer = 0
+					end
+				end
+				refreshHotkeyButtonVisual()
+			end)
+		end
+	end)
+
+	syncOverlayVisibility()
+end
+
 --================ QUICK KEY PAGE + FLOATING VERTICAL BAR ================
 do
 	local QUICK_KEY_ITEMS = {
@@ -2622,6 +3474,9 @@ do
 		{ id = "CTRL_CLICK_TP", label = "CTRL+CLICK TP", short = "CTRL+TP", toggleFn = function() Actions.setCtrlClickTP() end },
 		{ id = "CHANGE_PLAYER_TP", label = "CHANGE PLAYER TP", short = "NEXT TP", toggleFn = function() Actions.cycleChangePlayerTP() end },
 		{ id = "START_STOP", label = "START/STOP", short = "START/STOP", toggleFn = function() Actions.toggleStartStopFollow() end },
+		{ id = "FPS_BOOST", label = "FPS BOOST", short = "FPS BOOST", toggleFn = function() Actions.setFPSBoost() end },
+		{ id = "WHITE_SCREEN", label = "WHITE SCREEN", short = "WHITE", toggleFn = function() Actions.setWhiteScreen() end },
+		{ id = "AUTO_CLICK", label = "AUTO CLICK", short = "AUTO CLICK", toggleFn = function() Actions.setAutoClick() end },
 	}
 
 	local itemById = {}
@@ -2652,6 +3507,7 @@ do
 	QuickBarFrame.Active = true
 	QuickBarFrame.Parent = QuickBarGui
 	Instance.new("UICorner", QuickBarFrame).CornerRadius = UDim.new(0, 8)
+	registerMenuTransparencyTarget(QuickBarFrame, 0.45)
 
 	local quickStroke = Instance.new("UIStroke", QuickBarFrame)
 	quickStroke.Color = Color3.fromRGB(65, 165, 255)
@@ -2681,7 +3537,6 @@ do
 	barTitle.TextSize = 11
 	barTitle.TextXAlignment = Enum.TextXAlignment.Left
 	barTitle.Parent = barHeader
-	registerTextObject(barTitle, 0.1)
 
 	local minusBtn = Instance.new("TextButton")
 	minusBtn.Size = UDim2.fromOffset(20, 20)
@@ -2694,7 +3549,6 @@ do
 	minusBtn.TextSize = 14
 	minusBtn.Parent = barHeader
 	Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 4)
-	registerTextObject(minusBtn, 0.1)
 
 	local barItemsContainer = Instance.new("Frame")
 	barItemsContainer.Position = UDim2.fromOffset(6, 30)
@@ -2757,7 +3611,6 @@ do
 	warningLabel.Visible = false
 	warningLabel.ZIndex = 20
 	warningLabel.Parent = PageQuickKey
-	applyTextOutline(warningLabel, 0.25)
 
 	local fadeTween = nil
 	local function showSubtleDuplicateWarning(dupKeysList, affectedLabels)
@@ -2883,7 +3736,6 @@ do
 				floatingBtn.TextSize = 11
 				floatingBtn.Parent = barItemsContainer
 				Instance.new("UICorner", floatingBtn).CornerRadius = UDim.new(0, 6)
-				applyTextOutline(floatingBtn, 0.1)
 
 				floatingBtn.MouseButton1Click:Connect(function()
 					if item.toggleFn then
@@ -2945,7 +3797,6 @@ do
 		row.BorderSizePixel = 0
 		row.Parent = qkScroll
 		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
-		registerMenuSurface(row, 0, nil, 0)
 
 		local nameLbl = Instance.new("TextLabel")
 		nameLbl.Position = UDim2.fromOffset(10, 0)
@@ -2957,7 +3808,6 @@ do
 		nameLbl.TextSize = 11
 		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
 		nameLbl.Parent = row
-		registerTextObject(nameLbl, 0.15)
 
 		local stateBtn = Instance.new("TextButton")
 		stateBtn.Position = UDim2.new(0.47, 0, 0.15, 0)
@@ -2969,8 +3819,6 @@ do
 		stateBtn.TextSize = 11
 		stateBtn.Parent = row
 		Instance.new("UICorner", stateBtn).CornerRadius = UDim.new(0, 5)
-		registerMenuSurface(stateBtn, 0, nil, 0)
-		registerTextObject(stateBtn, 0.15)
 
 		local hotkeyBtn = Instance.new("TextButton")
 		hotkeyBtn.Position = UDim2.new(0.67, 0, 0.15, 0)
@@ -2982,8 +3830,6 @@ do
 		hotkeyBtn.TextSize = 11
 		hotkeyBtn.Parent = row
 		Instance.new("UICorner", hotkeyBtn).CornerRadius = UDim.new(0, 5)
-		registerMenuSurface(hotkeyBtn, 0, nil, 0)
-		registerTextObject(hotkeyBtn, 0.15)
 
 		rowRefs[item.id] = { stateBtn = stateBtn, hotkeyBtn = hotkeyBtn }
 
@@ -3041,6 +3887,9 @@ do
 	checkDuplicateHotkeys(false)
 end
 
-applyMenuOpacityPercent(Config.menuOpacityPercent)
+-- Apply saved/initial TRANSPARENT MENU state after all menu frames are registered
+applyTransparentMenuPercent(Config.transparentMenuPercent, true)
+
+-- Start on CHARACTER tab
 selectPage(PageCharacter)
-print("[DARKMINK MEGA CONTROL PANEL] Menu transparency & text outline updated.")
+print("[DARKMINK MEGA CONTROL PANEL] Upgraded & ready.")
